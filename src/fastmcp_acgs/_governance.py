@@ -50,10 +50,6 @@ _IDENTIFIER_VALUE = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:(?:[_-][A-Za-z0-9]+)+|[
 _MAX_IDENTIFIER_VALUE_LENGTH = 64
 # Control characters (Unicode category Cc) other than tab, newline and carriage return.
 _HIDDEN_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-# The hidden controls that ``str.split()`` does not treat as whitespace.
-_NON_SPACE_CONTROLS = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")
-# The hidden controls that ``str.split()`` treats as whitespace.
-_SPACE_CONTROLS = re.compile(r"[\x0b\x0c\x1c-\x1f\x85]")
 
 
 class Verdict(str, Enum):  # noqa: UP042  # StrEnum needs Python 3.11; this module is shared with a 3.10 package
@@ -108,36 +104,31 @@ def _render_scalar(value: Any) -> str:
 
 def _readings_without_hidden_controls(value: Any, rendered: str) -> list[str]:
     """
-    Render a leaf value that contains hidden control characters in the other ways it can be read.
+    Render a name or value that contains one hidden control character in the other ways it can be read.
 
-    Several control characters (vertical tab, form feed, U+001C to U+001F, NEL) count as whitespace
-    when a value is collapsed onto one line. One of them inside a word would split the word in two
-    and hide it from a keyword rule. Up to four more readings are produced: the whitespace controls and
-    the other controls are each either removed or turned into spaces.
+    A hidden control character can sit inside a word or stand between two words. Several of them
+    (vertical tab, form feed, U+001C to U+001F, NEL) also count as whitespace when a value is collapsed
+    onto one line, so inside a word they would split the word in two and hide it from a keyword rule.
+    Two more readings are produced: the character removed, and the character turned into a space.
 
-    With two or more of the whitespace controls, each one could be a separator or sit inside a word,
-    and no fixed set of readings covers every combination. Such a value is rejected.
+    With two or more hidden control characters, each one could play either role, and no fixed set of
+    readings covers every combination. Such a name or value is rejected.
 
     :returns: The readings that differ from ``rendered``, without duplicates.
-    :raises ValueError: If the value contains more than one whitespace control character.
+    :raises ValueError: If the name or value contains more than one hidden control character.
     """
     if value is None or isinstance(value, bool | int | float):
         return []
     text = value if isinstance(value, str) else str(value)
-    if not _HIDDEN_CONTROLS.search(text):
+    found = len(_HIDDEN_CONTROLS.findall(text))
+    if not found:
         return []
-    if len(_SPACE_CONTROLS.findall(text)) > 1:
-        msg = "A tool call argument contains more than one whitespace control character."
+    if found > 1:
+        msg = "A tool name, argument name or argument value contains more than one hidden control character."
         raise ValueError(msg)
     readings: list[str] = []
-    candidates = (
-        _NON_SPACE_CONTROLS.sub("", text),
-        _HIDDEN_CONTROLS.sub("", text),
-        _HIDDEN_CONTROLS.sub(" ", text),
-        _NON_SPACE_CONTROLS.sub(" ", _SPACE_CONTROLS.sub("", text)),
-    )
-    for candidate in candidates:
-        reading = " ".join(candidate.split())
+    for replacement in ("", " "):
+        reading = " ".join(_HIDDEN_CONTROLS.sub(replacement, text).split())
         if reading != rendered and reading not in readings:
             readings.append(reading)
     return readings
@@ -170,8 +161,9 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     Render a tool call as the text that ACGS keyword and pattern rules are matched against.
 
     The output has one ``path: value`` line per argument leaf, so argument names and values are
-    both visible to rules, and multi-line values are collapsed onto one line. A value that contains
-    hidden control characters is rendered again with those characters removed and as spaces. Identifiers
+    both visible to rules, and multi-line values are collapsed onto one line. A tool name, argument
+    name or value that contains one hidden control character (category Cc, except tab, newline and
+    carriage return) is rendered again with that character removed and as a space. Identifiers
     (the tool name, argument names and single-token string values) that contain separators or
     camelCase are repeated in a trailing ``normalized:`` line as plain words, so that a rule
     keyword such as ``skip audit`` also matches a tool named ``skip_audit``.
@@ -188,22 +180,23 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     :param tool_name: Name of the tool the model wants to call.
     :param arguments: The tool arguments, usually a mapping. Other values are rendered as ``input``.
     :returns: The text passed to ``GovernanceEngine.validate``.
-    :raises ValueError: If the arguments are nested deeper than ``MAX_ARGUMENT_DEPTH``, or a value
-        contains more than one whitespace control character (vertical tab, form feed, U+001C to
-        U+001F, NEL).
+    :raises ValueError: If the arguments are nested deeper than ``MAX_ARGUMENT_DEPTH``, or the tool
+        name, an argument name or a value contains more than one hidden control character.
     """
-    lines = [f"tool: {tool_name}", "arguments:"]
-    identifiers = [tool_name]
+    tool_readings = [tool_name, *_readings_without_hidden_controls(tool_name, tool_name)]
+    lines = [*(f"tool: {reading}" for reading in tool_readings), "arguments:"]
+    identifiers = list(tool_readings)
     leaves = list(_flatten(arguments, "" if isinstance(arguments, Mapping) else "input", 0))
     if isinstance(arguments, Mapping) and not arguments:
         leaves = []
     if not leaves:
         lines.append("(none)")
     for path, leaf in leaves:
+        names = [path, *_readings_without_hidden_controls(path, path)]
         rendered = _render_scalar(leaf)
         readings = [rendered, *_readings_without_hidden_controls(leaf, rendered)]
-        lines.extend(f"{path}: {reading}" for reading in readings)
-        identifiers.append(path)
+        lines.extend(f"{name}: {reading}" for name in names for reading in readings)
+        identifiers.extend(names)
         if isinstance(leaf, str):
             identifiers.extend(
                 reading
