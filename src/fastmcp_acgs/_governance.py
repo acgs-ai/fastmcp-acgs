@@ -44,8 +44,12 @@ _REVIEW_ACTIONS = frozenset({ViolationAction.REQUIRE_HUMAN_REVIEW, ViolationActi
 
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _SEPARATORS = re.compile(r"[\s_\-./:\[\]]+")
-_IDENTIFIER_VALUE = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z0-9]+|[A-Z][a-z0-9]+)+$")
+# Each separator group consumes at least one separator character, so the pattern cannot backtrack
+# over ambiguous splits of a run of letters and digits.
+_IDENTIFIER_VALUE = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:(?:[_-][A-Za-z0-9]+)+|[A-Z][a-z0-9]+)$")
 _MAX_IDENTIFIER_VALUE_LENGTH = 64
+# Control characters (Unicode category Cc) other than tab, newline and carriage return.
+_HIDDEN_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 class Verdict(str, Enum):  # noqa: UP042  # StrEnum needs Python 3.11; this module is shared with a 3.10 package
@@ -98,6 +102,26 @@ def _render_scalar(value: Any) -> str:
     return " ".join(str(value).split())
 
 
+def _reject_hidden_controls(value: Any) -> None:
+    """
+    Reject a name or value that contains a hidden control character.
+
+    A hidden control character can sit inside a word or stand between two words. Several of them
+    (vertical tab, form feed, U+001C to U+001F, NEL) also count as whitespace when a value is collapsed
+    onto one line, so inside a word they would split the word in two and hide it from a keyword rule.
+    The visible rest of an escape sequence, such as ``[0m`` after ESC, stays inside the word as well.
+    No rendering of such text can be trusted, so it is rejected.
+
+    :raises ValueError: If the name or value contains a hidden control character.
+    """
+    if value is None or isinstance(value, bool | int | float):
+        return
+    text = value if isinstance(value, str) else str(value)
+    if _HIDDEN_CONTROLS.search(text):
+        msg = "A tool name, argument name or argument value contains a hidden control character."
+        raise ValueError(msg)
+
+
 def _flatten(value: Any, path: str, depth: int) -> Iterator[tuple[str, Any]]:
     """Yield ``(dotted_path, leaf_value)`` pairs for nested mappings and sequences."""
     if depth > MAX_ARGUMENT_DEPTH:
@@ -125,7 +149,10 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     Render a tool call as the text that ACGS keyword and pattern rules are matched against.
 
     The output has one ``path: value`` line per argument leaf, so argument names and values are
-    both visible to rules, and multi-line values are collapsed onto one line. Identifiers
+    both visible to rules, and multi-line values are collapsed onto one line. A tool name, argument
+    name or value that contains a hidden control character (category Cc, except tab, newline and
+    carriage return) is rejected; callers whose tools legitimately receive such values can pass their
+    own ``tool_call_formatter`` to ``ToolCallGovernor``. Identifiers
     (the tool name, argument names and single-token string values) that contain separators or
     camelCase are repeated in a trailing ``normalized:`` line as plain words, so that a rule
     keyword such as ``skip audit`` also matches a tool named ``skip_audit``.
@@ -142,8 +169,10 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     :param tool_name: Name of the tool the model wants to call.
     :param arguments: The tool arguments, usually a mapping. Other values are rendered as ``input``.
     :returns: The text passed to ``GovernanceEngine.validate``.
-    :raises ValueError: If the arguments are nested deeper than ``MAX_ARGUMENT_DEPTH``.
+    :raises ValueError: If the arguments are nested deeper than ``MAX_ARGUMENT_DEPTH``, or the tool
+        name, an argument name or a value contains a hidden control character.
     """
+    _reject_hidden_controls(tool_name)
     lines = [f"tool: {tool_name}", "arguments:"]
     identifiers = [tool_name]
     leaves = list(_flatten(arguments, "" if isinstance(arguments, Mapping) else "input", 0))
@@ -152,6 +181,8 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     if not leaves:
         lines.append("(none)")
     for path, leaf in leaves:
+        _reject_hidden_controls(path)
+        _reject_hidden_controls(leaf)
         rendered = _render_scalar(leaf)
         lines.append(f"{path}: {rendered}")
         identifiers.append(path)
