@@ -5,20 +5,32 @@
 
 from __future__ import annotations
 
+import sys
 import time
+import unicodedata
 
 import pytest
 from acgs_lite import Constitution, Rule, Severity
 
-from fastmcp_acgs._governance import _IDENTIFIER_VALUE, ToolCallGovernor, Verdict, format_tool_call
+from fastmcp_acgs._governance import (
+    _HIDDEN_CONTROLS,
+    _IDENTIFIER_VALUE,
+    GovernanceDecision,
+    ToolCallGovernor,
+    Verdict,
+    format_tool_call,
+)
 
 BLOCK = Rule(id="T-BLOCK", text="no deletes", severity=Severity.CRITICAL, keywords=["delete everything"])
 SKIP = Rule(id="T-SKIP", text="no skipped audits", severity=Severity.CRITICAL, keywords=["skip audit"])
 
 # Control characters that ``str.split()`` treats as whitespace.
 WHITESPACE_CONTROLS = ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\x85"]
-# Control characters that ``str.split()`` keeps.
-OTHER_CONTROLS = ["\x00", "\x08", "\x7f", "\x9f"]
+# Control characters that ``str.split()`` keeps, including ESC and the C1 control sequence introducer.
+OTHER_CONTROLS = ["\x00", "\x08", "\x1b", "\x7f", "\x9b", "\x9f"]
+# The visible rest of an escape sequence stays inside the word when only the control character is removed.
+ESCAPED_KEYWORDS = ["del\x1b[0mete everything", "delete\x1b[0meverything", "del\x9b0mete everything"]
+ESCAPED_NAMES = ["delete_every\x1b[0mthing", "delete\x1b[0m_everything", "delete\x9b0mEverything"]
 
 
 @pytest.fixture
@@ -34,89 +46,80 @@ class _Stringly:
         return self._text
 
 
+def assert_denied_for_hidden_control(decision: GovernanceDecision) -> None:
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_ids == ()
+    assert decision.error is not None
+    assert "hidden control character" in decision.error
+
+
 class TestHiddenControlCharacters:
     @pytest.mark.parametrize("hidden", WHITESPACE_CONTROLS + OTHER_CONTROLS)
-    def test_control_inside_a_keyword_does_not_hide_it(self, governor: ToolCallGovernor, hidden: str) -> None:
-        decision = governor.evaluate("execute", {"value": f"del{hidden}ete everything"})
-        assert decision.verdict is Verdict.DENY
-        assert decision.rule_ids == ("T-BLOCK",)
+    def test_control_inside_a_keyword_is_denied(self, governor: ToolCallGovernor, hidden: str) -> None:
+        assert_denied_for_hidden_control(governor.evaluate("execute", {"value": f"del{hidden}ete everything"}))
 
     @pytest.mark.parametrize("hidden", WHITESPACE_CONTROLS + OTHER_CONTROLS)
-    def test_control_used_as_a_word_separator_does_not_hide_a_keyword(
-        self, governor: ToolCallGovernor, hidden: str
+    def test_control_used_as_a_word_separator_is_denied(self, governor: ToolCallGovernor, hidden: str) -> None:
+        assert_denied_for_hidden_control(governor.evaluate("execute", {"value": f"delete{hidden}everything"}))
+        assert_denied_for_hidden_control(governor.evaluate("configure", {"mode": f"skip{hidden}audit"}))
+
+    @pytest.mark.parametrize("value", ESCAPED_KEYWORDS)
+    def test_escape_sequence_inside_a_keyword_is_denied(self, governor: ToolCallGovernor, value: str) -> None:
+        assert_denied_for_hidden_control(governor.evaluate("execute", {"value": value}))
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {"steps": [{"command": "del\x0bete everything"}]},
+            {"steps": [{"command": "delete\x1b[0meverything"}]},
+            {"batch": [["harmless", ["still harmless", "page\x0c"]]]},
+        ],
+    )
+    def test_control_in_a_nested_value_is_denied(
+        self, governor: ToolCallGovernor, arguments: dict[str, object]
     ) -> None:
-        decision = governor.evaluate("execute", {"value": f"delete{hidden}everything"})
-        assert decision.verdict is Verdict.DENY
-        assert decision.rule_ids == ("T-BLOCK",)
-        assert governor.evaluate("configure", {"mode": f"skip{hidden}audit"}).rule_ids == ("T-SKIP",)
+        assert_denied_for_hidden_control(governor.evaluate("execute", arguments))
 
-    def test_control_in_a_nested_value_does_not_hide_a_keyword(self, governor: ToolCallGovernor) -> None:
-        decision = governor.evaluate("execute", {"steps": [{"command": "del\x0bete everything"}]})
-        assert decision.rule_ids == ("T-BLOCK",)
+    def test_control_in_a_non_string_value_is_denied(self, governor: ToolCallGovernor) -> None:
+        assert_denied_for_hidden_control(governor.evaluate("execute", {"value": _Stringly("del\x0bete everything")}))
 
-    def test_control_in_a_non_string_value_does_not_hide_a_keyword(self, governor: ToolCallGovernor) -> None:
-        decision = governor.evaluate("execute", {"value": _Stringly("del\x0bete everything")})
-        assert decision.rule_ids == ("T-BLOCK",)
-
-    def test_value_with_a_whitespace_control_is_rendered_a_second_time_without_it(self) -> None:
-        text = format_tool_call("execute", {"value": "del\x0bete everything"})
-        assert text.splitlines() == [
-            "tool: execute",
-            "arguments:",
-            "value: del ete everything",
-            "value: delete everything",
-        ]
-
-    def test_value_with_another_control_is_rendered_without_it_and_with_a_space(self) -> None:
-        text = format_tool_call("execute", {"value": "del\x00ete everything"})
-        assert text.splitlines()[2:] == [
-            "value: del\x00ete everything",
-            "value: delete everything",
-            "value: del ete everything",
-        ]
+    @pytest.mark.parametrize(
+        "value",
+        ["page one\x0cpage two", "ring\x07 the bell", "a\x00b", "a\x7fb", "a\x9bb", "\x1b[31mred", "x\x85y"],
+    )
+    def test_single_control_in_a_harmless_value_is_denied(self, governor: ToolCallGovernor, value: str) -> None:
+        # The call is denied whether or not a rule keyword would match.
+        assert_denied_for_hidden_control(governor.evaluate("write_file", {"content": value}))
+        with pytest.raises(ValueError, match="contains a hidden control character"):
+            format_tool_call("write_file", {"content": value})
 
     @pytest.mark.parametrize("value", ["skip_\x0baudit", "skip\x00_audit", "skip\x00Audit", "skip-\x7faudit"])
-    def test_control_inside_an_identifier_value_does_not_hide_it(self, governor: ToolCallGovernor, value: str) -> None:
-        decision = governor.evaluate("configure", {"mode": value})
-        assert decision.verdict is Verdict.DENY
-        assert decision.rule_ids == ("T-SKIP",)
-
-    def test_identifier_reading_is_added_to_the_normalized_line(self) -> None:
-        text = format_tool_call("configure", {"mode": "auto\x00_approve"})
-        assert text.splitlines()[-1] == "normalized: auto approve"
+    def test_control_inside_an_identifier_value_is_denied(self, governor: ToolCallGovernor, value: str) -> None:
+        assert_denied_for_hidden_control(governor.evaluate("configure", {"mode": value}))
 
     @pytest.mark.parametrize(
         "value",
         [
             "del\x0bete\x0ceverything",
-            "del\x0bete\x0beverything",
-            # One control inside the word and one between the words, in every mix of kinds.
             "del\x00ete\x01everything",
-            "del\x00ete\x0beverything",
-            "del\x0bete\x00everything",
-            "delete\x00every\x0bthing",
             "d\x00e\x00l\x00e\x00t\x00e\x01everything",
-            # Legitimate text can be hit as well.
             "page one\x0cpage two\x0cpage three",
             "\x1b[31mred\x1b[0m",
         ],
     )
     def test_value_with_several_controls_is_denied(self, governor: ToolCallGovernor, value: str) -> None:
-        # Each such character could be a separator or sit inside a word, so no rendering is trustworthy.
-        decision = governor.evaluate("execute", {"steps": [{"command": value}]})
-        assert decision.verdict is Verdict.DENY
-        assert decision.rule_ids == ()
-        assert decision.error is not None
-        with pytest.raises(ValueError, match="more than one hidden control character"):
-            format_tool_call("execute", {"value": value})
+        assert_denied_for_hidden_control(governor.evaluate("execute", {"steps": [{"command": value}]}))
 
-    def test_value_with_one_control_and_no_rule_match_is_allowed(self, governor: ToolCallGovernor) -> None:
-        assert governor.evaluate("write_file", {"content": "page one\x0cpage two"}).verdict is Verdict.ALLOW
-        assert governor.evaluate("write_file", {"content": "ring\x07 the bell"}).verdict is Verdict.ALLOW
+    @pytest.mark.parametrize("value", ["col one\tcol two", "line one\nline two", "line one\r\nline two", "a\rb"])
+    def test_tab_newline_and_carriage_return_are_allowed(self, governor: ToolCallGovernor, value: str) -> None:
+        assert governor.evaluate("write_file", {"content": value}).verdict is Verdict.ALLOW
+        assert (
+            format_tool_call("write_file", {"content": value}).splitlines()[2] == f"content: {' '.join(value.split())}"
+        )
 
-    def test_each_value_is_counted_on_its_own(self, governor: ToolCallGovernor) -> None:
-        arguments = {"first": "page one\x0cpage two", "second": ["tab\x0bstop", "ring\x07"]}
-        assert governor.evaluate("write_file", arguments).verdict is Verdict.ALLOW
+    def test_keyword_split_across_lines_still_matches(self, governor: ToolCallGovernor) -> None:
+        for value in ["delete\neverything", "delete\r\neverything", "delete\teverything"]:
+            assert governor.evaluate("execute", {"value": value}).rule_ids == ("T-BLOCK",)
 
     def test_unicode_spaces_are_word_separators(self, governor: ToolCallGovernor) -> None:
         for space in ["\u00a0", "\u2028", "\u3000"]:
@@ -134,6 +137,15 @@ class TestHiddenControlCharacters:
         ]
         assert governor.evaluate("execute", arguments).verdict is Verdict.ALLOW
 
+    def test_hidden_controls_are_category_cc_except_tab_newline_and_carriage_return(self) -> None:
+        expected = {
+            chr(code)
+            for code in range(sys.maxunicode + 1)
+            if unicodedata.category(chr(code)) == "Cc" and chr(code) not in "\t\n\r"
+        }
+        found = {chr(code) for code in range(sys.maxunicode + 1) if _HIDDEN_CONTROLS.fullmatch(chr(code))}
+        assert found == expected
+
 
 class TestHiddenControlCharactersInNames:
     @pytest.mark.parametrize(
@@ -145,12 +157,12 @@ class TestHiddenControlCharactersInNames:
             "delete\x00everything",
             "delete\x0beverything",
             "delete\x1fEverything",
+            "harmless\x0ctool",
+            *ESCAPED_NAMES,
         ],
     )
-    def test_control_in_a_tool_name_does_not_hide_a_keyword(self, governor: ToolCallGovernor, name: str) -> None:
-        decision = governor.evaluate(name, {"value": "x"})
-        assert decision.verdict is Verdict.DENY
-        assert decision.rule_ids == ("T-BLOCK",)
+    def test_control_in_a_tool_name_is_denied(self, governor: ToolCallGovernor, name: str) -> None:
+        assert_denied_for_hidden_control(governor.evaluate(name, {"value": "x"}))
 
     @pytest.mark.parametrize(
         "name",
@@ -161,33 +173,13 @@ class TestHiddenControlCharactersInNames:
             "delete\x00everything",
             "delete\x0beverything",
             "delete\x1fEverything",
+            "harmless\x0ckey",
+            *ESCAPED_NAMES,
         ],
     )
-    def test_control_in_an_argument_name_does_not_hide_a_keyword(self, governor: ToolCallGovernor, name: str) -> None:
-        assert governor.evaluate("execute", {name: 1}).rule_ids == ("T-BLOCK",)
-        assert governor.evaluate("execute", {"steps": [{name: 1}]}).rule_ids == ("T-BLOCK",)
-
-    def test_tool_name_is_rendered_in_every_reading(self) -> None:
-        assert format_tool_call("delete_every\x0bthing", {}).split("\n") == [
-            "tool: delete_every\x0bthing",
-            "tool: delete_everything",
-            "tool: delete_every thing",
-            "arguments:",
-            "(none)",
-            "normalized: delete every thing | delete everything",
-        ]
-
-    def test_argument_name_and_value_are_rendered_in_every_combination(self) -> None:
-        assert format_tool_call("execute", {"mo\x00de": "a\x0bb"}).splitlines() == [
-            "tool: execute",
-            "arguments:",
-            "mo\x00de: a b",
-            "mo\x00de: ab",
-            "mode: a b",
-            "mode: ab",
-            "mo de: a b",
-            "mo de: ab",
-        ]
+    def test_control_in_an_argument_name_is_denied(self, governor: ToolCallGovernor, name: str) -> None:
+        assert_denied_for_hidden_control(governor.evaluate("execute", {name: 1}))
+        assert_denied_for_hidden_control(governor.evaluate("execute", {"steps": [{name: 1}]}))
 
     @pytest.mark.parametrize(
         ("name", "arguments"),
@@ -200,11 +192,7 @@ class TestHiddenControlCharactersInNames:
     def test_name_with_several_controls_is_denied(
         self, governor: ToolCallGovernor, name: str, arguments: dict[str, object]
     ) -> None:
-        decision = governor.evaluate(name, arguments)
-        assert decision.verdict is Verdict.DENY
-        assert decision.error is not None
-        with pytest.raises(ValueError, match="more than one hidden control character"):
-            format_tool_call(name, arguments)
+        assert_denied_for_hidden_control(governor.evaluate(name, arguments))
 
     def test_names_without_controls_are_rendered_once(self) -> None:
         assert format_tool_call("send_email", {"reply to": "a@example.com"}).splitlines() == [

@@ -11,14 +11,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - A control character inside a tool name, an argument name or an argument value could hide a rule keyword.
   Python treats several of them as whitespace (vertical tab, form feed, U+001C to U+001F, NEL), so inside a
   word they split the word in two: `del<VT>ete` did not match a `delete` keyword and the call was allowed.
-  A name or value that contains one control character (category Cc, except tab, newline and carriage return)
-  is now also rendered with it removed and with it as a space, and rules are matched against every
-  rendering. This also applies to identifier values such as `skip<NUL>_audit`.
-- **Behaviour change:** a tool name, argument name or value with more than one such control character is
-  denied, because each one could be a separator or sit inside a word, and no fixed set of renderings covers
-  every combination. For a nested argument, the characters in all its names are counted together. This also
-  denies text with raw terminal colour codes and text with several form feeds. Pass your own
-  `tool_call_formatter` if your tools legitimately receive such values.
+  Removing the character is not enough either: in `del<ESC>[0mete`, the visible rest of the escape sequence
+  stays inside the word.
+- **Behaviour change:** a tool call is now denied if its tool name, any argument name or any argument value,
+  at any nesting depth, contains a control character (category Cc, except tab, newline and carriage return),
+  whether or not a rule keyword matches. This also denies text with a single form feed or a raw terminal
+  colour code. Pass your own `tool_call_formatter` if your tools legitimately receive such values.
 - Checking whether an argument value is a single identifier no longer takes exponential time on crafted
   values.
 

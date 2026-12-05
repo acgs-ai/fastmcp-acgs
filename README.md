@@ -177,9 +177,8 @@ issue_refund: refunded 20.0 for A-17
 
    Each argument leaf is one `path: value` line (nested values use `a.b[0].c` paths), so both argument names and
    values are visible to rules. Whitespace inside values is collapsed so phrases split across lines still match.
-   A tool name, argument name or value that contains one hidden control character is also
-   rendered with it removed and with it as a space. With more than one hidden control character
-   in a name or value, the call is denied.
+   If a tool name, argument name or value contains a hidden control character (category Cc, except tab,
+   newline and carriage return), the call is denied.
    Identifiers written in `snake_case`, `kebab-case` or `camelCase` (the tool name, argument names, and
    single-token string values) are repeated as plain words on the `normalized:` line, so the keyword
    `skip audit` also matches a tool called `skip_audit`. Nothing is truncated.

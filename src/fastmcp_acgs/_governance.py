@@ -102,36 +102,24 @@ def _render_scalar(value: Any) -> str:
     return " ".join(str(value).split())
 
 
-def _readings_without_hidden_controls(value: Any, rendered: str) -> list[str]:
+def _reject_hidden_controls(value: Any) -> None:
     """
-    Render a name or value that contains one hidden control character in the other ways it can be read.
+    Reject a name or value that contains a hidden control character.
 
     A hidden control character can sit inside a word or stand between two words. Several of them
     (vertical tab, form feed, U+001C to U+001F, NEL) also count as whitespace when a value is collapsed
     onto one line, so inside a word they would split the word in two and hide it from a keyword rule.
-    Two more readings are produced: the character removed, and the character turned into a space.
+    The visible rest of an escape sequence, such as ``[0m`` after ESC, stays inside the word as well.
+    No rendering of such text can be trusted, so it is rejected.
 
-    With two or more hidden control characters, each one could play either role, and no fixed set of
-    readings covers every combination. Such a name or value is rejected.
-
-    :returns: The readings that differ from ``rendered``, without duplicates.
-    :raises ValueError: If the name or value contains more than one hidden control character.
+    :raises ValueError: If the name or value contains a hidden control character.
     """
     if value is None or isinstance(value, bool | int | float):
-        return []
+        return
     text = value if isinstance(value, str) else str(value)
-    found = len(_HIDDEN_CONTROLS.findall(text))
-    if not found:
-        return []
-    if found > 1:
-        msg = "A tool name, argument name or argument value contains more than one hidden control character."
+    if _HIDDEN_CONTROLS.search(text):
+        msg = "A tool name, argument name or argument value contains a hidden control character."
         raise ValueError(msg)
-    readings: list[str] = []
-    for replacement in ("", " "):
-        reading = " ".join(_HIDDEN_CONTROLS.sub(replacement, text).split())
-        if reading != rendered and reading not in readings:
-            readings.append(reading)
-    return readings
 
 
 def _flatten(value: Any, path: str, depth: int) -> Iterator[tuple[str, Any]]:
@@ -162,8 +150,9 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
 
     The output has one ``path: value`` line per argument leaf, so argument names and values are
     both visible to rules, and multi-line values are collapsed onto one line. A tool name, argument
-    name or value that contains one hidden control character (category Cc, except tab, newline and
-    carriage return) is rendered again with that character removed and as a space. Identifiers
+    name or value that contains a hidden control character (category Cc, except tab, newline and
+    carriage return) is rejected; callers whose tools legitimately receive such values can pass their
+    own ``tool_call_formatter`` to ``ToolCallGovernor``. Identifiers
     (the tool name, argument names and single-token string values) that contain separators or
     camelCase are repeated in a trailing ``normalized:`` line as plain words, so that a rule
     keyword such as ``skip audit`` also matches a tool named ``skip_audit``.
@@ -181,28 +170,28 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     :param arguments: The tool arguments, usually a mapping. Other values are rendered as ``input``.
     :returns: The text passed to ``GovernanceEngine.validate``.
     :raises ValueError: If the arguments are nested deeper than ``MAX_ARGUMENT_DEPTH``, or the tool
-        name, an argument name or a value contains more than one hidden control character.
+        name, an argument name or a value contains a hidden control character.
     """
-    tool_readings = [tool_name, *_readings_without_hidden_controls(tool_name, tool_name)]
-    lines = [*(f"tool: {reading}" for reading in tool_readings), "arguments:"]
-    identifiers = list(tool_readings)
+    _reject_hidden_controls(tool_name)
+    lines = [f"tool: {tool_name}", "arguments:"]
+    identifiers = [tool_name]
     leaves = list(_flatten(arguments, "" if isinstance(arguments, Mapping) else "input", 0))
     if isinstance(arguments, Mapping) and not arguments:
         leaves = []
     if not leaves:
         lines.append("(none)")
     for path, leaf in leaves:
-        names = [path, *_readings_without_hidden_controls(path, path)]
+        _reject_hidden_controls(path)
+        _reject_hidden_controls(leaf)
         rendered = _render_scalar(leaf)
-        readings = [rendered, *_readings_without_hidden_controls(leaf, rendered)]
-        lines.extend(f"{name}: {reading}" for name in names for reading in readings)
-        identifiers.extend(names)
-        if isinstance(leaf, str):
-            identifiers.extend(
-                reading
-                for reading in readings
-                if len(reading) <= _MAX_IDENTIFIER_VALUE_LENGTH and _IDENTIFIER_VALUE.match(reading)
-            )
+        lines.append(f"{path}: {rendered}")
+        identifiers.append(path)
+        if (
+            isinstance(leaf, str)
+            and len(rendered) <= _MAX_IDENTIFIER_VALUE_LENGTH
+            and _IDENTIFIER_VALUE.match(rendered)
+        ):
+            identifiers.append(rendered)
     normalized: list[str] = []
     for identifier in identifiers:
         words = _humanize(identifier)
